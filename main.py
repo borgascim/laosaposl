@@ -3606,12 +3606,38 @@ def forward_loop(job_id: str):
             return
     verb = "Forwarded" if mode == "forward" else "Copied"
 
-    chatty = not (interval and interval < 1.0)      # sub-second gaps: keep the panel log quiet
+    def _live():
+        """Current speed / custom interval / change counter (the adjust endpoint edits these while running)."""
+        with tasks_lock:
+            j = forward_jobs.get(job_id, {})
+            return j.get("speed_mode", "slow"), j.get("interval_sec"), j.get("delay_ver", 0)
+
+    def _chatty() -> bool:
+        iv = _live()[1]
+        return not (iv and iv < 1.0)                 # sub-second gaps: keep the panel log quiet
 
     def _delay() -> float:
-        if interval:
-            return max(FORWARD_MIN_CUSTOM_INTERVAL, interval * random.uniform(0.9, 1.15))
-        return next_delay(speed_mode)
+        spd, iv, _ = _live()
+        if iv:
+            return max(FORWARD_MIN_CUSTOM_INTERVAL, iv * random.uniform(0.9, 1.15))
+        return next_delay(spd)
+
+    def _wait_next(t_ref: float):
+        """Wait until t_ref + delay. A live delay change re-times the wait from the last send."""
+        ver = _live()[2]
+        d = _delay()
+        target = t_ref + d
+        if _chatty():
+            log_forward(job_id, f"Next in {d:.1f}s")
+        while is_forward_running(job_id):
+            remaining = target - time.time()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.2, remaining))
+            cur = _live()[2]
+            if cur != ver:
+                ver = cur
+                target = t_ref + _delay()
 
     sent_total = 0
     finished_by_count = False
@@ -3649,7 +3675,7 @@ def forward_loop(job_id: str):
             if ok:
                 sent_total += 1
                 suffix = f"/{max_count}" if max_count else ""
-                log_forward(job_id, f"{verb} to {tid_str} ({sent_total}{suffix})", sent_inc=1, to_panel=chatty)
+                log_forward(job_id, f"{verb} to {tid_str} ({sent_total}{suffix})", sent_inc=1, to_panel=_chatty())
                 if max_count and sent_total >= max_count:
                     finished_by_count = True
                     break
@@ -3658,10 +3684,7 @@ def forward_loop(job_id: str):
 
             if not is_forward_running(job_id):
                 break
-            d = _delay()
-            if chatty:
-                log_forward(job_id, f"Next in {d:.1f}s")
-            _forward_sleep(job_id, d)
+            _wait_next(time.time())
 
     set_forward_running(job_id, False)
     log_forward(job_id, f"Finished ({sent_total} sent)" if finished_by_count else "Stopped")
@@ -3679,6 +3702,12 @@ class StartForwardReq(BaseModel):
     mode: Optional[str] = "forward"            # "forward" = native Forwarded message, "copy" = plain re-send
     source_thread_id: Optional[str] = None     # GC the selected message was read from
     from_own: Optional[bool] = False           # was the selected message sent by this account
+
+
+class ForwardAdjustReq(BaseModel):
+    delta: Optional[float] = None          # +/- seconds on the current delay
+    speed_mode: Optional[str] = None       # switch to the fast / slow preset
+    interval_sec: Optional[float] = None   # set an exact custom interval
 
 
 class SessionLoginReq(BaseModel):
@@ -3938,6 +3967,7 @@ async def api_state(x_panel_token: Optional[str] = Header(default=None), token: 
                     "interval_sec": j.get("interval_sec"),
                     "max_count": j.get("max_count"),
                     "mode": j.get("mode", "copy"),
+                    "source_thread_id": str(j.get("source_thread_id") or ""),
                     "running": bool(j.get("running", False)),
                     "msg_count": j.get("msg_count", 0),
                     "last_event": j.get("last_event", ""),
@@ -5298,6 +5328,43 @@ def api_forward_start(
             "interval_sec": interval, "max_count": max_count}
 
 
+@app.post("/api/forward/{job_id}/adjust")
+def api_forward_adjust(
+    job_id: str,
+    body: ForwardAdjustReq,
+    x_panel_token: Optional[str] = Header(default=None),
+    token: Optional[str] = None,
+):
+    """Change a forward job's delay while it runs (same idea as the WS 'Msg -0.1 / +0.1' buttons)."""
+    verify_auth(x_panel_token, token)
+    if body.delta is None and body.speed_mode is None and body.interval_sec is None:
+        raise HTTPException(status_code=400, detail="Send delta, speed_mode or interval_sec.")
+    new_speed = None
+    if body.speed_mode is not None:
+        new_speed = body.speed_mode.strip().lower()
+        if new_speed not in ("slow", "fast"):
+            raise HTTPException(status_code=400, detail="speed_mode must be 'slow' or 'fast'.")
+    if body.interval_sec is not None and not (FORWARD_MIN_CUSTOM_INTERVAL <= body.interval_sec <= 3600):
+        raise HTTPException(status_code=400, detail=f"Interval must be {FORWARD_MIN_CUSTOM_INTERVAL:g}-3600 seconds.")
+    with tasks_lock:
+        job = forward_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Forward job not found.")
+        if new_speed is not None:
+            job["speed_mode"] = new_speed
+            job["interval_sec"] = None
+        if body.interval_sec is not None:
+            job["interval_sec"] = round(float(body.interval_sec), 2)
+        if body.delta is not None:
+            cur = job.get("interval_sec") or (9.0 if job.get("speed_mode") == "fast" else 55.0)
+            job["interval_sec"] = round(min(3600.0, max(FORWARD_MIN_CUSTOM_INTERVAL, cur + float(body.delta))), 2)
+        job["delay_ver"] = job.get("delay_ver", 0) + 1
+        out_speed, out_iv = job.get("speed_mode"), job.get("interval_sec")
+    desc = f"{out_iv:g}s custom" if out_iv else f"{out_speed} preset"
+    log_forward(job_id, f"Delay changed -> {desc}")
+    return {"ok": True, "job_id": job_id, "speed_mode": out_speed, "interval_sec": out_iv}
+
+
 @app.post("/api/forward/{job_id}/stop")
 def api_forward_stop(
     job_id: str,
@@ -5650,19 +5717,26 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <div class="card">
       <h2>3b. Forward Selected Message (Repeat in GC)</h2>
-      <div class="muted">Pick a message from the GC and it is forwarded again and again. <strong>Forward</strong> sends it as a real Instagram forward (shows the "Forwarded" label); <strong>Copy</strong> just re-sends the plain text. Text messages only. Fast and slow use the same timing as the other senders.</div>
+      <div class="muted">Fetch a message from one GC (<strong>From</strong>) and send it into other GC(s) (<strong>To</strong>), again and again. Leave To blank to send back into the same GC. <strong>Forward</strong> sends it as a real Instagram forward (shows the "Forwarded" label); <strong>Copy</strong> just re-sends the plain text. Text messages only. Fast and slow use the same timing as the other senders.</div>
 
       <div class="grid-2" style="margin-top:8px;">
         <div>
           <label>WS Session / Login</label>
           <select id="fwdLoginSelect"></select>
 
-          <label>GC Thread ID(s) (blank = Selected Thread IDs from section 2). Messages are loaded from the first one.</label>
-          <input id="fwdThreadIds" placeholder="Paste GC thread ID(s), or use Fetch GCs / Copy Selected" />
+          <label>From GC: thread to fetch the message from</label>
+          <input id="fwdSourceThread" placeholder="Source GC thread ID" />
+
+          <label>To GC(s): thread(s) to send into (blank = same as From)</label>
+          <input id="fwdThreadIds" placeholder="Target GC thread ID(s), comma separated" />
+
           <div class="row">
-            <button class="secondary" onclick="fwdCopySelected()">Copy Selected GCs</button>
-            <button class="secondary" onclick="globalFetchChats('fwdThreadIds', true)">🌐 Fetch GCs</button>
-            <button onclick="loadForwardMessages()">Load Messages</button>
+            <button class="secondary" onclick="fwdUseSelected('from')">Selected → From</button>
+            <button class="secondary" onclick="fwdUseSelected('to')">Selected → To</button>
+            <button class="secondary" onclick="globalFetchChats('fwdThreadIds', true)">🌐 Fetch GCs → To</button>
+          </div>
+          <div class="row">
+            <button onclick="loadForwardMessages()">Load Messages from From GC</button>
             <span class="muted" id="fwdMsgStatus"></span>
           </div>
           <div id="fwdMessagesBox" class="picker-box"></div>
@@ -6513,7 +6587,16 @@ HTML_PAGE = """<!DOCTYPE html>
                   <span class="badge speed-badge">${j.interval_sec ? escapeHtml(String(j.interval_sec)) + "S" : escapeHtml((j.speed_mode || "slow").toUpperCase())}</span>
                   <span class="badge">${j.mode === "forward" ? "FORWARD" : "COPY"}</span>
                 </div>
-                <div class="muted">GCs: ${(j.thread_ids || []).length} · Sent: ${j.msg_count}${j.max_count ? " / " + j.max_count : ""} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
+                <div class="muted">${j.source_thread_id ? "From " + escapeHtml(j.source_thread_id) + " → " : ""}${(j.thread_ids || []).length} GC(s) · Sent: ${j.msg_count}${j.max_count ? " / " + j.max_count : ""} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
+                ${j.running ? `<div class="row" style="margin-top:6px;">
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', -1)">Delay -1</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', -0.1)">Delay -0.1</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', 0.1)">Delay +0.1</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', 1)">Delay +1</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', null, null, 0.1)">0.1s</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', null, 'fast')">Fast</button>
+                  <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', null, 'slow')">Slow</button>
+                </div>` : ""}
               </div>
               ${j.running ? `<button class="danger" onclick="stopForward('${escapeHtml(j.job_id)}')">Stop</button>` : ""}
             </div>
@@ -6787,25 +6870,45 @@ HTML_PAGE = """<!DOCTYPE html>
     let fwdLoadedThread = "";
     let fwdSelected = null;
 
-    function fwdThreadList() {
+    function fwdToList() {
       const raw = document.getElementById("fwdThreadIds").value.trim();
-      return raw ? parseThreadStringList(raw) : getSelectedThreadStrings();
+      return raw ? parseThreadStringList(raw) : [];
     }
 
-    function fwdCopySelected() {
+    function fwdFromThread() {
+      const raw = document.getElementById("fwdSourceThread").value.trim();
+      const list = raw ? parseThreadStringList(raw) : [];
+      if (list.length) return list[0];
+      const to = fwdToList();              // blank From = first To GC
+      return to.length ? to[0] : "";
+    }
+
+    function fwdTargets() {
+      const to = fwdToList();
+      if (to.length) return to;
+      const from = fwdFromThread();        // blank To = same GC as From
+      return from ? [from] : [];
+    }
+
+    function fwdUseSelected(which) {
       const tids = getSelectedThreadStrings();
       if (!tids.length) return showToast("Select or enter GC thread IDs first", true);
-      document.getElementById("fwdThreadIds").value = tids.join(", ");
-      showToast(`Copied ${tids.length} GC ID(s)`);
+      if (which === "from") {
+        document.getElementById("fwdSourceThread").value = tids[0];
+        showToast("From GC set");
+      } else {
+        document.getElementById("fwdThreadIds").value = tids.join(", ");
+        showToast(`To GC(s): ${tids.length}`);
+      }
     }
 
     async function loadForwardMessages() {
       const status = document.getElementById("fwdMsgStatus");
       try {
-        const tids = fwdThreadList();
-        if (!tids.length) return showToast("Pick or enter a GC thread ID first", true);
+        const fromTid = fwdFromThread();
+        if (!fromTid) return showToast("Enter the From GC thread ID first", true);
         const parsed = parseSelectedLogin(document.getElementById("fwdLoginSelect").value);
-        const params = new URLSearchParams({ thread_id: tids[0], limit: "30" });
+        const params = new URLSearchParams({ thread_id: fromTid, limit: "30" });
         if (parsed.ws_uid) params.set("ws_uid", parsed.ws_uid);
         if (parsed.username) params.set("username", parsed.username);
         const sidOverride = (document.getElementById("globalSessionId")?.value || "").trim();
@@ -6813,7 +6916,7 @@ HTML_PAGE = """<!DOCTYPE html>
         status.textContent = "Loading...";
         const { data } = await api(`/api/forward/messages?${params.toString()}`, "GET", null, 60000);
         fwdLoadedMessages = data.messages || [];
-        fwdLoadedThread = data.thread_id || tids[0];
+        fwdLoadedThread = data.thread_id || fromTid;
         fwdSelected = null;
         renderForwardMessages();
         status.textContent = `${fwdLoadedMessages.length} message(s) loaded`;
@@ -6847,13 +6950,14 @@ HTML_PAGE = """<!DOCTYPE html>
     async function startForward() {
       try {
         const parsed = parseSelectedLogin(document.getElementById("fwdLoginSelect").value);
-        const thread_ids = fwdThreadList();
+        const thread_ids = fwdTargets();
         const text = document.getElementById("fwdText").value.trim();
-        if (!thread_ids.length) return showToast("Pick or enter at least 1 GC thread ID", true);
+        if (!thread_ids.length) return showToast("Enter the From GC and/or at least 1 To GC", true);
         if (!text) return showToast("Select a message (or type the text) to forward", true);
         const mode = document.getElementById("fwdMode").value;
         if (mode === "forward") {
           if (!fwdSelected) return showToast("Forward mode: click a message in the loaded list first (or switch to Copy)", true);
+          if (fwdSelected.thread !== fwdFromThread()) return showToast("The From GC changed. Click Load Messages and pick the message again", true);
           if (fwdSelected.text !== text) return showToast("You edited the text. A forward sends the original, so reselect the message or switch to Copy", true);
         }
         const intervalRaw = document.getElementById("fwdInterval").value.trim();
@@ -6871,6 +6975,18 @@ HTML_PAGE = """<!DOCTYPE html>
           from_own: mode === "forward" ? fwdSelected.from_own : false,
         });
         showToast(`Started ${mode} ${data.job_id}`);
+        refreshState();
+      } catch (e) { showToast(e.message, true); }
+    }
+
+    async function fwdAdjust(jobId, delta, speed, interval) {
+      try {
+        const { data } = await api(`/api/forward/${encodeURIComponent(jobId)}/adjust`, "POST", {
+          delta: delta ?? null,
+          speed_mode: speed ?? null,
+          interval_sec: interval ?? null,
+        });
+        showToast(data.interval_sec ? `Delay ${data.interval_sec}s` : `Speed ${data.speed_mode}`);
         refreshState();
       } catch (e) { showToast(e.message, true); }
     }
