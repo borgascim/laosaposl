@@ -3458,7 +3458,7 @@ def set_forward_running(job_id: str, running: bool):
             forward_jobs[job_id]["running"] = running
 
 
-def log_forward(job_id: str, msg: str, sent_inc: int = 0, to_panel: bool = True):
+def log_forward(job_id: str, msg: str, sent_inc: int = 0, to_panel: bool = True, rename_inc: int = 0):
     global GLOBAL_MESSAGES_SENT
     with tasks_lock:
         job = forward_jobs.get(job_id)
@@ -3467,6 +3467,8 @@ def log_forward(job_id: str, msg: str, sent_inc: int = 0, to_panel: bool = True)
         if sent_inc > 0:
             job["msg_count"] += sent_inc
             GLOBAL_MESSAGES_SENT += sent_inc
+        if rename_inc > 0:
+            job["rename_count"] = job.get("rename_count", 0) + rename_inc
         job["last_event"] = msg
         job["last_update"] = datetime.now().strftime("%H:%M:%S")
     if to_panel:
@@ -3592,6 +3594,33 @@ def forward_loop(job_id: str):
         mode = job.get("mode", "copy")
         source_thread_id = job.get("source_thread_id")
         from_own = bool(job.get("from_own", False))
+        use_nc = bool(job.get("use_nc", False))
+        nc_text = (job.get("nc_text") or "").strip()
+        target_name = (job.get("target_name") or "").strip()
+
+    rename_sid = session_id or clean_session_id((getattr(cl, "sessionid", "") or "") if cl is not None else "")
+
+    def _nc_title() -> str:
+        base = nc_text if nc_text else get_active_group_title_template()
+        raw = base.replace("{TARGET}", target_name).strip() or target_name or "GC"
+        return format_nc_title(raw)
+
+    def _rename_gc(tid_str: str) -> tuple[bool, str]:
+        """NC: rename this GC (saved account first, web session as fallback)."""
+        title = _nc_title()
+        err = ""
+        if cl is not None:
+            try:
+                cl.direct_thread_update_title(int(tid_str), title)
+                return True, ""
+            except Exception as exc:
+                err = str(exc)[:40]
+        if rename_sid:
+            r_ok, r_err = _rename_thread_by_session(rename_sid, ua, tid_str, title)
+            if r_ok:
+                return True, ""
+            err = r_err or err
+        return False, err or "no rename method"
 
     fwd_sock = None
     if mode == "forward":
@@ -3641,7 +3670,7 @@ def forward_loop(job_id: str):
 
     sent_total = 0
     finished_by_count = False
-    log_forward(job_id, f"Started {mode} ({len(thread_ids)} GC(s), {'custom ' + str(interval) + 's' if interval else speed_mode})")
+    log_forward(job_id, f"Started {mode} {'with NC' if use_nc else 'without NC'} ({len(thread_ids)} GC(s), {'custom ' + str(interval) + 's' if interval else speed_mode})")
 
     while is_forward_running(job_id) and not finished_by_count:
         for tid_str in thread_ids:
@@ -3675,7 +3704,14 @@ def forward_loop(job_id: str):
             if ok:
                 sent_total += 1
                 suffix = f"/{max_count}" if max_count else ""
-                log_forward(job_id, f"{verb} to {tid_str} ({sent_total}{suffix})", sent_inc=1, to_panel=_chatty())
+                nc_note, renamed = "", False
+                if use_nc and is_forward_running(job_id):
+                    renamed, nc_err = _rename_gc(tid_str)
+                    nc_note = " + NC" if renamed else f" (NC err: {nc_err[:30]})"
+                log_forward(
+                    job_id, f"{verb} to {tid_str} ({sent_total}{suffix}){nc_note}",
+                    sent_inc=1, rename_inc=1 if renamed else 0, to_panel=_chatty(),
+                )
                 if max_count and sent_total >= max_count:
                     finished_by_count = True
                     break
@@ -3702,6 +3738,9 @@ class StartForwardReq(BaseModel):
     mode: Optional[str] = "forward"            # "forward" = native Forwarded message, "copy" = plain re-send
     source_thread_id: Optional[str] = None     # GC the selected message was read from
     from_own: Optional[bool] = False           # was the selected message sent by this account
+    use_nc: Optional[bool] = False             # rename each GC right after forwarding into it
+    nc_text: Optional[str] = ""                # GC name to use (blank = Group Name Template)
+    target_name: Optional[str] = ""            # replaces {TARGET} in the NC title
 
 
 class ForwardAdjustReq(BaseModel):
@@ -3968,6 +4007,8 @@ async def api_state(x_panel_token: Optional[str] = Header(default=None), token: 
                     "max_count": j.get("max_count"),
                     "mode": j.get("mode", "copy"),
                     "source_thread_id": str(j.get("source_thread_id") or ""),
+                    "use_nc": bool(j.get("use_nc", False)),
+                    "rename_count": j.get("rename_count", 0),
                     "running": bool(j.get("running", False)),
                     "msg_count": j.get("msg_count", 0),
                     "last_event": j.get("last_event", ""),
@@ -5317,6 +5358,10 @@ def api_forward_start(
             "mode": mode,
             "source_thread_id": source_tid,
             "from_own": bool(body.from_own),
+            "use_nc": bool(body.use_nc),
+            "nc_text": (body.nc_text or "").strip()[:75],
+            "target_name": (body.target_name or "").strip()[:75],
+            "rename_count": 0,
             "running": True,
             "msg_count": 0,
             "last_event": f"Queued ({len(tids)} GC(s))",
@@ -5325,7 +5370,7 @@ def api_forward_start(
 
     threading.Thread(target=forward_loop, args=(job_id,), daemon=True).start()
     return {"ok": True, "job_id": job_id, "thread_ids": tids, "speed_mode": speed, "mode": mode,
-            "interval_sec": interval, "max_count": max_count}
+            "use_nc": bool(body.use_nc), "interval_sec": interval, "max_count": max_count}
 
 
 @app.post("/api/forward/{job_id}/adjust")
@@ -5717,7 +5762,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <div class="card">
       <h2>3b. Forward Selected Message (Repeat in GC)</h2>
-      <div class="muted">Fetch a message from one GC (<strong>From</strong>) and send it into other GC(s) (<strong>To</strong>), again and again. Leave To blank to send back into the same GC. <strong>Forward</strong> sends it as a real Instagram forward (shows the "Forwarded" label); <strong>Copy</strong> just re-sends the plain text. Text messages only. Fast and slow use the same timing as the other senders.</div>
+      <div class="muted">Fetch a message from one GC (<strong>From</strong>) and send it into other GC(s) (<strong>To</strong>), again and again. Leave To blank to send back into the same GC. With several To GCs, they are sent one at a time, in order, with the delay between each send. <strong>Forward</strong> sends it as a real Instagram forward (shows the "Forwarded" label); <strong>Copy</strong> just re-sends the plain text. Text messages only. Fast and slow use the same timing as the other senders.</div>
 
       <div class="grid-2" style="margin-top:8px;">
         <div>
@@ -5767,6 +5812,22 @@ HTML_PAGE = """<!DOCTYPE html>
 
           <label>Stop after this many sends (optional)</label>
           <input id="fwdCount" type="number" min="1" max="10000" placeholder="blank = keep going until stopped" />
+
+          <div class="two-col-inline">
+            <div>
+              <label>NC Option</label>
+              <select id="fwdNcMode">
+                <option value="false" selected>Without NC (send only)</option>
+                <option value="true">With NC (send, then rename that GC)</option>
+              </select>
+            </div>
+            <div>
+              <label>Target name for {TARGET} in the NC title (optional)</label>
+              <input id="fwdTargetName" placeholder="Used if the GC name template has {TARGET}" />
+            </div>
+          </div>
+          <label>New GC Name Text (optional, blank = Group Name Template)</label>
+          <input id="fwdNcText" placeholder="Optional GC name after each send" />
         </div>
       </div>
 
@@ -6586,8 +6647,9 @@ HTML_PAGE = """<!DOCTYPE html>
                   <span class="badge ${j.running ? "on" : "off"}">${j.running ? "RUNNING" : "STOPPED"}</span>
                   <span class="badge speed-badge">${j.interval_sec ? escapeHtml(String(j.interval_sec)) + "S" : escapeHtml((j.speed_mode || "slow").toUpperCase())}</span>
                   <span class="badge">${j.mode === "forward" ? "FORWARD" : "COPY"}</span>
+                  <span class="badge">${j.use_nc ? "WITH NC" : "NO NC"}</span>
                 </div>
-                <div class="muted">${j.source_thread_id ? "From " + escapeHtml(j.source_thread_id) + " → " : ""}${(j.thread_ids || []).length} GC(s) · Sent: ${j.msg_count}${j.max_count ? " / " + j.max_count : ""} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
+                <div class="muted">${j.source_thread_id ? "From " + escapeHtml(j.source_thread_id) + " → " : ""}${(j.thread_ids || []).length} GC(s) · Sent: ${j.msg_count}${j.max_count ? " / " + j.max_count : ""}${j.use_nc ? " · Renamed: " + (j.rename_count || 0) : ""} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
                 ${j.running ? `<div class="row" style="margin-top:6px;">
                   <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', -1)">Delay -1</button>
                   <button class="secondary" onclick="fwdAdjust('${escapeHtml(j.job_id)}', -0.1)">Delay -0.1</button>
@@ -6971,10 +7033,13 @@ HTML_PAGE = """<!DOCTYPE html>
           interval_sec: intervalRaw ? Number(intervalRaw) : null,
           max_count: countRaw ? parseInt(countRaw, 10) : null,
           mode,
+          use_nc: document.getElementById("fwdNcMode").value === "true",
+          nc_text: document.getElementById("fwdNcText").value.trim(),
+          target_name: document.getElementById("fwdTargetName").value.trim() || document.getElementById("targetInput").value.trim(),
           source_thread_id: mode === "forward" ? fwdSelected.thread : null,
           from_own: mode === "forward" ? fwdSelected.from_own : false,
         });
-        showToast(`Started ${mode} ${data.job_id}`);
+        showToast(`Started ${mode} ${data.job_id} (${data.use_nc ? "with NC" : "without NC"})`);
         refreshState();
       } catch (e) { showToast(e.message, true); }
     }
